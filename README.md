@@ -168,3 +168,30 @@ Callers pin `@v1`, so a prompt or model change reaches every repo when `v1` move
 3. Move `v1`: `git tag -f v1 && git push -f origin v1`.
 
 Breaking input changes go to `v2`.
+
+## Repo baseline tiers
+
+**Standard** (every active org repo; reference: `MnemoShare/mnemo-provisioner`):
+
+- Protected default branch, by classic protection or a ruleset: 1 approval, stale reviews dismissed, CI as required
+  status checks, admins enforced (a ruleset counts only with no bypass actors), force pushes and deletions blocked.
+- A hosted claude-review caller (`.github/workflows/claude-code-review.yml`, or a call to `claude-review.yml` here).
+- gitleaks and trivy in CI.
+- Listed in the weekly change report's `DEFAULT_REPOS`.
+
+**Enhanced** (the `mnemoshare` app repo's extras, not audited): merge queue, code owners on release branches, signed
+commits, Scout/VEX.
+
+Repos with no push for 180 days are dormant; archived repos are skipped.
+
+Audit them with `scripts/repo-baseline-audit.py` (python3 and an authenticated `gh`; read-only):
+
+```bash
+scripts/repo-baseline-audit.py            # markdown table
+scripts/repo-baseline-audit.py --json
+```
+
+It exits 1 when an active repo is below standard or an exception matches no repo. Accepted shortfalls go in
+`repo-baseline-exceptions.yml` (`repo`, `reason`, `ticket`); the verdict becomes `exception`. Whether a repo is in the
+change-report app installation is not readable without the app's own token, so it is not audited. Tests:
+`python3 -m unittest discover -s tests -p '*_test.py'`.

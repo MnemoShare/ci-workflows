@@ -1,0 +1,6 @@
+# Repos that stay below the standard baseline on purpose. Each entry: repo, reason, ticket.
+# An entry that matches no org repo fails the audit.
+#
+# - repo: example
+#   reason: why it cannot meet the standard
+#   ticket: MCI-0
