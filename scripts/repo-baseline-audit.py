@@ -184,42 +184,128 @@ def strip_comment(line, quote_aware=True):
     return line
 
 
+BLOCK_KEY_RE = re.compile(r"^(\s*(?:-\s+)?)([\w.-]+):\s*[|>][+-]?\d*$")
+USES_RUN_RE = re.compile(r"^(\s*(?:-\s+)?)(uses|run):\s*(.*?)\s*$")
+ON_KEY_RE = re.compile(r"^(?:on|\"on\"|'on'|true|\"true\"|'true')\s*:\s*(.*)$")
+PR_TRIGGERS = {"pull_request", "pull_request_target"}
+WRAPPERS = {"sudo", "time", "exec", "env", "command", "nohup", "bash", "sh", "python", "python3"}
+SHELL_KEYWORDS = {"if", "then", "do", "else", "!", "{", "("}
+RUNNERS = {"npx", "pnpx", "bunx", "uvx", "pipx"}
+CONTAINER_CLIS = {"docker", "podman"}
+
+
 def command_lines(text):
-    """Yields ('uses'|'run', text) for each uses: value and run: command (inline or block scalar)."""
-    block_col = None
+    """Yields ('uses'|'run', text) for each uses: value and each run: command (inline, or per line of a block).
+
+    Other block scalars (with: script: |) are skipped so their content never reads as a step key.
+    """
+    block_col, block_key = None, None
     for raw in text.splitlines():
         if not raw.strip():
             continue
         indent = len(raw) - len(raw.lstrip(" "))
         if block_col is not None:
             if indent > block_col:
-                yield "run", strip_comment(raw, quote_aware=False)
+                if block_key == "run":
+                    yield "run", strip_comment(raw, quote_aware=False)
                 continue
             block_col = None
         line = strip_comment(raw)
-        m = re.match(r"^(\s*(?:-\s+)?)(uses|run):\s*(.*?)\s*$", line)
+        m = BLOCK_KEY_RE.match(line)
+        if m:
+            block_col, block_key = len(m.group(1)), m.group(2)
+            continue
+        m = USES_RUN_RE.match(line)
+        if m and m.group(3):
+            yield m.group(2), m.group(3)
+
+
+def triggers(text):
+    """Event names in the top-level on: of a workflow (string, list, inline map, block list or block map)."""
+    lines = [(len(r) - len(r.lstrip(" ")), strip_comment(r).strip()) for r in text.splitlines() if r.strip()]
+    for i, (indent, line) in enumerate(lines):
+        m = ON_KEY_RE.match(line) if indent == 0 else None
         if not m:
             continue
-        kind, val = m.group(2), m.group(3)
-        if kind == "run" and re.match(r"^[|>][+-]?\d*$", val):
-            block_col = len(m.group(1))
-        elif val:
-            yield kind, val
+        val = m.group(1).strip()
+        if val:
+            if val[0] in "[{":
+                return set(re.findall(r"[A-Za-z_]+", val))
+            return {val.strip("\"'")}
+        out, child = set(), None
+        for ind, ln in lines[i + 1:]:
+            if ind == 0:
+                break
+            child = ind if child is None else child
+            if ln.startswith("-"):
+                out.add(ln[1:].strip().split(":")[0].strip("\"' "))
+            elif ind == child:
+                out.add(ln.split(":")[0].strip("\"' "))
+        return out
+    return set()
+
+
+def uses_scanners(val):
+    tokens = re.split(r"[/@:\s]+", val.strip("\"'").lower())
+    return {s for s in SCANNERS if any(t == s or t.startswith(s + "-") or t.endswith("-" + s) for t in tokens)}
+
+
+def name_is(token, tool):
+    return re.match(rf"^{tool}([-_.].*)?$", token.rsplit("/", 1)[-1].lower()) is not None
+
+
+def run_scanners(line):
+    """Scanners whose command word starts a shell segment of the line (also via docker run image, npx, bash script)."""
+    found = set()
+    for seg in re.split(r"&&|\|\||[;|]", line):
+        toks, i = seg.split(), 0
+        while i < len(toks):
+            t = toks[i]
+            if t in WRAPPERS or t in SHELL_KEYWORDS or re.match(r"^\w+=", t):
+                i += 1
+                while t in WRAPPERS and i < len(toks) and toks[i].startswith("-"):
+                    i += 1
+                continue
+            break
+        if i >= len(toks):
+            continue
+        cmd, rest = toks[i], toks[i + 1:]
+        if cmd.rsplit("/", 1)[-1] in CONTAINER_CLIS:
+            cands = [t.split("@")[0].split(":")[0] for t in rest if "/" in t and not t.startswith("-")]
+        elif cmd in RUNNERS:
+            cands = [t for t in rest if not t.startswith("-") and t not in ("run", "dlx")][:1]
+        else:
+            cands = [cmd]
+        found |= {s for s in SCANNERS if any(name_is(c, s) for c in cands)}
+    return found
 
 
 def workflow_facts(text):
     cmds = list(command_lines(text))
-    return {"scanners": {s for s in SCANNERS if any(s in v.lower() for _, v in cmds)},
-            "hosted_call": any(k == "uses" and REVIEW_CALL_RE.search(v) for k, v in cmds),
-            "review_action": any(k == "uses" and REVIEW_ACTION_RE.match(v.strip("\"'")) for k, v in cmds),
-            "local_calls": {m.group(1) for k, v in cmds if k == "uses"
-                            for m in [LOCAL_WORKFLOW_RE.match(v.strip("\"'"))] if m}}
+    scanners = set()
+    for k, v in cmds:
+        scanners |= uses_scanners(v) if k == "uses" else run_scanners(v)
+    uses = [v.strip("\"'") for k, v in cmds if k == "uses"]
+    return {"scanners": scanners, "triggers": triggers(text),
+            "hosted_call": any(REVIEW_CALL_RE.search(v) for v in uses),
+            "review_action": any(REVIEW_ACTION_RE.match(v) for v in uses),
+            "local_calls": {m.group(1) for v in uses for m in [LOCAL_WORKFLOW_RE.match(v)] if m}}
 
 
 def has_review_caller(facts):
-    """facts: {path: workflow_facts}. A hosted call, the review action itself, or a local reusable file that has it."""
-    return any(f["hosted_call"] or f["review_action"]
-               or any(facts.get(p, {}).get("review_action") for p in f["local_calls"]) for f in facts.values())
+    """facts: {path: workflow_facts}. The workflow must run on pull_request(_target) and either call the hosted
+    review, run the review action itself, or call a local file that declares workflow_call and runs the action.
+    """
+    for f in facts.values():
+        if not f["triggers"] & PR_TRIGGERS:
+            continue
+        if f["hosted_call"] or f["review_action"]:
+            return True
+        for path in f["local_calls"]:
+            g = facts.get(path)
+            if g and g["review_action"] and "workflow_call" in g["triggers"]:
+                return True
+    return False
 
 
 def workflows(api, repo, branch):
@@ -289,12 +375,13 @@ def inspect(api, repo, change_repos, now):
                     unenforced.append(k)
         if unenforced:
             why.append("admins not enforced for: " + ", ".join(unenforced))
-    if not res["review_caller"]:
-        why.append("no claude-review caller")
-    if not res["gitleaks"]:
-        why.append("no gitleaks")
-    if not res["trivy"]:
-        why.append("no trivy")
+    if not wnotes:  # with unreadable workflows the three checks are unknown, not missing
+        if not res["review_caller"]:
+            why.append("no claude-review caller")
+        if not res["gitleaks"]:
+            why.append("no gitleaks")
+        if not res["trivy"]:
+            why.append("no trivy")
     if not res["in_change_report"]:
         why.append("not in change report")
     for n in res["notes"]:
@@ -341,7 +428,8 @@ def apply_exceptions(results, exceptions):
     for e in exceptions:
         r = by_name.get(e["repo"])
         if r is not None and r["verdict"] in ("below", "unknown") and set(findings(r)) <= set(e["reasons"]):
-            r["exception"] = {"reason": e["reason"], "ticket": e["ticket"]}
+            r["exception"] = {"reason": e["reason"], "ticket": e["ticket"],
+                              "stale_reasons": sorted(set(e["reasons"]) - set(findings(r)))}
             r["verdict"] = "exception"
         else:
             unused.append(e)
@@ -411,6 +499,11 @@ def markdown(results, unused):
     notes = [f"- {r['repo']}: {n}" for r in results for n in r["notes"]]
     if notes:
         lines += ["", "Read problems:"] + notes
+    stale = [(r["repo"], r["exception"]["stale_reasons"]) for r in results
+             if r["verdict"] == "exception" and r["exception"]["stale_reasons"]]
+    if stale:
+        lines += ["", "Stale exception reasons (the repo no longer has these findings; remove them):"]
+        lines += [f"- {n}: {'; '.join(x)}" for n, x in stale]
     if unused:
         lines += ["", "Unused exceptions (no repo, repo no longer failing, or findings left over):"]
         lines += [f"- {e['repo']} ({e['ticket']})" for e in unused]
@@ -432,7 +525,8 @@ def run(api, org, exceptions_path, as_json, now, exceptions_required=False):
                          indent=2) + "\n"
     else:
         out = markdown(results, unused)
-    failed = bool(unused) or any(r["verdict"] in ("below", "unknown") for r in results)
+    failed = bool(unused) or any(r["verdict"] in ("below", "unknown")
+                                 or r.get("exception", {}).get("stale_reasons") for r in results)
     return out, (1 if failed else 0)
 
 
