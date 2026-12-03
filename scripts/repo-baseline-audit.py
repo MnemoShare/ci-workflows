@@ -2,9 +2,10 @@
 """Audit every active MnemoShare repo against the standard baseline tier (see README, "Repo baseline tiers").
 
 Read-only: only GET requests through the gh CLI. Usage:
-  scripts/repo-baseline-audit.py [--json] [--exceptions FILE] [--org ORG] [--out FILE]
-Exit 0 when every active repo is standard, dormant, archived or excepted and every exception matched a repo;
-1 when a repo is below or an exception is unused; 2 when the audit could not run.
+  scripts/repo-baseline-audit.py [--json] [--exceptions FILE] [--org ORG] [--out FILE] [--no-cache]
+Exit 0: every active repo is standard or excepted and every exception was used.
+Exit 1: a repo is below or unknown, or an exception is unused.
+Exit 2: the audit could not run (read failure, bad exceptions file, unparseable change-report list).
 """
 import argparse
 import ast
@@ -21,11 +22,17 @@ CHANGE_REPORT_REF = "demo/0.x"
 CHANGE_REPORT_PATH = ".github/scripts/change-report.py"
 DORMANT_DAYS = 180
 CACHE_TTL = "1h"
-DEFAULT_EXCEPTIONS = Path(__file__).resolve().parent.parent / "repo-baseline-exceptions.yml"
-REVIEW_CALLER_FILE = ".github/workflows/claude-code-review.yml"
-REVIEW_CALL_RE = re.compile(r"MnemoShare/ci-workflows/\.github/workflows/claude-review\.yml")
+DEFAULT_EXCEPTIONS = Path(__file__).resolve().parent.parent / "repo-baseline-exceptions.json"
+REVIEW_CALL_RE = re.compile(r"MnemoShare/ci-workflows/\.github/workflows/claude-review\.yml(@|\s|$)")
+SCANNERS = ("gitleaks", "trivy")
 MIN_APPROVALS = 1
 MIN_REQUIRED_CHECKS = 1
+REQUIREMENTS = ("approvals", "stale", "checks", "force_push", "deletion")
+REQ_SHORTFALL = {"approvals": f"approvals < {MIN_APPROVALS}", "stale": "stale reviews not dismissed",
+                 "checks": "no required status checks", "force_push": "force push allowed",
+                 "deletion": "deletion allowed"}
+UNKNOWN_ADMINS = "admins unknown (ruleset unreadable)"
+EXCEPTION_KEYS = {"repo", "reason", "reasons", "ticket"}
 
 
 class GhError(Exception):
@@ -37,8 +44,11 @@ class GhError(Exception):
 class Gh:
     """Thin gh wrapper; tests substitute an object with the same get()."""
 
+    def __init__(self, cache=True):
+        self.cache = cache
+
     def get(self, path, raw=False, paginate=False):
-        cmd = ["gh", "api", "--cache", CACHE_TTL]
+        cmd = ["gh", "api"] + (["--cache", CACHE_TTL] if self.cache else [])
         if raw:
             cmd += ["-H", "Accept: application/vnd.github.raw"]
         if paginate:
@@ -66,76 +76,163 @@ def optional(api, path, **kw):
         return None, f"{path.split('?')[0]}: {e}"
 
 
+def strict(api, path, **kw):
+    """Returns (data, note); every failure, 404 included, is a note."""
+    try:
+        return api.get(path, **kw), None
+    except GhError as e:
+        return None, f"{path.split('?')[0]}: {e}"
+
+
 def parse_time(s):
     return dt.datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
 
 
 def protection(api, repo, branch):
-    """Merges classic protection and the effective ruleset rules into one shape."""
+    """Per requirement, the sources that meet it and whether each holds for admins.
+
+    A source's enforced flag is True (classic with enforce_admins, ruleset with zero bypass actors), False, or
+    None (ruleset bypass list unreadable).
+    """
     r = repo["name"]
     notes = []
-    p = {"approvals": 0, "dismiss_stale": False, "code_owners": False, "checks": 0, "enforce_admins": False,
-         "force_push_blocked": False, "deletion_blocked": False, "bypass_actors": None, "sources": []}
+    sources = []
+    met = {k: [] for k in REQUIREMENTS}  # (enforced) per source that meets the requirement
+    vals = {"approvals": 0, "checks": 0, "code_owners": False}
 
     classic, note = optional(api, f"repos/{ORG}/{r}/branches/{branch}/protection")
     if note:
         notes.append(note)
     if classic:
-        p["sources"].append("classic")
+        sources.append("classic")
+        enforced = (classic.get("enforce_admins") or {}).get("enabled") is True
         rev = classic.get("required_pull_request_reviews") or {}
-        p["approvals"] = max(p["approvals"], rev.get("required_approving_review_count", 0))
-        p["dismiss_stale"] |= bool(rev.get("dismiss_stale_reviews"))
-        p["code_owners"] |= bool(rev.get("require_code_owner_reviews"))
+        n = rev.get("required_approving_review_count", 0)
+        vals["approvals"] = max(vals["approvals"], n)
+        vals["code_owners"] |= bool(rev.get("require_code_owner_reviews"))
         sc = classic.get("required_status_checks") or {}
-        p["checks"] = max(p["checks"], len(sc.get("checks") or sc.get("contexts") or []))
-        p["enforce_admins"] |= bool((classic.get("enforce_admins") or {}).get("enabled"))
-        p["force_push_blocked"] |= not (classic.get("allow_force_pushes") or {}).get("enabled", False)
-        p["deletion_blocked"] |= not (classic.get("allow_deletions") or {}).get("enabled", False)
+        c = len(sc.get("checks") or sc.get("contexts") or [])
+        vals["checks"] = max(vals["checks"], c)
+        if n >= MIN_APPROVALS:
+            met["approvals"].append(enforced)
+        if rev.get("dismiss_stale_reviews") is True:
+            met["stale"].append(enforced)
+        if c >= MIN_REQUIRED_CHECKS:
+            met["checks"].append(enforced)
+        if (classic.get("allow_force_pushes") or {}).get("enabled") is False:
+            met["force_push"].append(enforced)
+        if (classic.get("allow_deletions") or {}).get("enabled") is False:
+            met["deletion"].append(enforced)
 
-    rules, note = optional(api, f"repos/{ORG}/{r}/rules/branches/{branch}")
+    rules, note = optional(api, f"repos/{ORG}/{r}/rules/branches/{branch}", paginate=True)
     if note:
         notes.append(note)
     rules = rules or []
     if rules:
-        p["sources"].append("ruleset")
-    ids = sorted({x["ruleset_id"] for x in rules if x.get("ruleset_id") is not None})
+        sources.append("ruleset")
+    bypass = {}
+    for i in sorted({x["ruleset_id"] for x in rules if x.get("ruleset_id") is not None}):
+        rs, note = strict(api, f"repos/{ORG}/{r}/rulesets/{i}")
+        if note:
+            notes.append(note)
+        # GitHub omits bypass_actors for a token that cannot administer the repo.
+        actors = rs.get("bypass_actors") if isinstance(rs, dict) else None
+        bypass[i] = len(actors) if isinstance(actors, list) else None
+        if rs is not None and bypass[i] is None:
+            notes.append(f"repos/{ORG}/{r}/rulesets/{i}: no bypass_actors in response")
     for x in rules:
         t, params = x.get("type"), x.get("parameters") or {}
+        n = bypass.get(x.get("ruleset_id"))
+        enforced = None if n is None else n == 0
         if t == "pull_request":
-            p["approvals"] = max(p["approvals"], params.get("required_approving_review_count", 0))
-            p["dismiss_stale"] |= bool(params.get("dismiss_stale_reviews_on_push"))
-            p["code_owners"] |= bool(params.get("require_code_owner_review"))
+            a = params.get("required_approving_review_count", 0)
+            vals["approvals"] = max(vals["approvals"], a)
+            vals["code_owners"] |= bool(params.get("require_code_owner_review"))
+            if a >= MIN_APPROVALS:
+                met["approvals"].append(enforced)
+            if params.get("dismiss_stale_reviews_on_push") is True:
+                met["stale"].append(enforced)
         elif t == "required_status_checks":
-            p["checks"] = max(p["checks"], len(params.get("required_status_checks") or []))
+            c = len(params.get("required_status_checks") or [])
+            vals["checks"] = max(vals["checks"], c)
+            if c >= MIN_REQUIRED_CHECKS:
+                met["checks"].append(enforced)
         elif t == "non_fast_forward":
-            p["force_push_blocked"] = True
+            met["force_push"].append(enforced)
         elif t == "deletion":
-            p["deletion_blocked"] = True
-    if ids:
-        bypass = 0
-        for i in ids:
-            rs, note = optional(api, f"repos/{ORG}/{r}/rulesets/{i}")
-            if note:
-                notes.append(note)
-            bypass += len((rs or {}).get("bypass_actors") or [])
-        p["bypass_actors"] = bypass
-        if bypass == 0:
-            p["enforce_admins"] = True
+            met["deletion"].append(enforced)
+    known = [v for v in bypass.values() if v is not None]
+    p = {"approvals": vals["approvals"], "checks": vals["checks"], "code_owners": vals["code_owners"],
+         "dismiss_stale": bool(met["stale"]), "force_push_blocked": bool(met["force_push"]),
+         "deletion_blocked": bool(met["deletion"]), "sources": sources,
+         "bypass_actors": None if len(known) < len(bypass) else sum(known) if bypass else None, "met": met}
     return p, notes
 
 
+def strip_comment(line, quote_aware=True):
+    quote = None
+    for i, ch in enumerate(line):
+        if quote_aware and ch in "\"'":
+            if quote is None:
+                quote = ch
+            elif quote == ch:
+                quote = None
+        elif ch == "#" and quote is None and (i == 0 or line[i - 1] in " \t"):
+            return line[:i]
+    return line
+
+
+def command_lines(text):
+    """Yields ('uses'|'run', text) for each uses: value and run: command (inline or block scalar)."""
+    block_col = None
+    for raw in text.splitlines():
+        if not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if block_col is not None:
+            if indent > block_col:
+                yield "run", strip_comment(raw, quote_aware=False)
+                continue
+            block_col = None
+        line = strip_comment(raw)
+        m = re.match(r"^(\s*(?:-\s+)?)(uses|run):\s*(.*?)\s*$", line)
+        if not m:
+            continue
+        kind, val = m.group(2), m.group(3)
+        if kind == "run" and re.match(r"^[|>][+-]?\d*$", val):
+            block_col = len(m.group(1))
+        elif val:
+            yield kind, val
+
+
+def workflow_facts(text):
+    cmds = list(command_lines(text))
+    scanners = {s for s in SCANNERS if any(s in v.lower() for _, v in cmds)}
+    caller = any(k == "uses" and REVIEW_CALL_RE.search(v) for k, v in cmds)
+    return caller, scanners
+
+
 def workflows(api, repo, branch):
-    """Returns ({path: text}, notes) for the default branch."""
+    """Returns ({path: text} of active workflows on the default branch, notes)."""
     r = repo["name"]
     listing, note = optional(api, f"repos/{ORG}/{r}/contents/.github/workflows?ref={branch}")
     notes = [note] if note else []
+    names = [f for f in listing if isinstance(listing, list) and f.get("type") == "file"
+             and f["name"].endswith((".yml", ".yaml"))] if listing else []
+    if not names:
+        return {}, notes
+    state, note = strict(api, f"repos/{ORG}/{r}/actions/workflows?per_page=100", paginate=True)
+    if note:
+        return {}, notes + [note]
+    active = {w["path"] for pg in state or [] for w in (pg.get("workflows") or []) if w.get("state") == "active"}
     files = {}
-    for f in listing if isinstance(listing, list) else []:
-        if f.get("type") == "file" and f["name"].endswith((".yml", ".yaml")):
-            text, note = optional(api, f"repos/{ORG}/{r}/contents/{f['path']}?ref={branch}", raw=True)
-            if note:
-                notes.append(note)
-            files[f["path"]] = text or ""
+    for f in names:
+        if f["path"] not in active:
+            continue
+        text, note = optional(api, f"repos/{ORG}/{r}/contents/{f['path']}?ref={branch}", raw=True)
+        if note:
+            notes.append(note)
+        files[f["path"]] = text or ""
     return files, notes
 
 
@@ -145,7 +242,7 @@ def inspect(api, repo, change_repos, now):
     pushed = parse_time(repo.get("pushed_at"))
     res = {"repo": r, "visibility": repo.get("visibility") or ("private" if repo.get("private") else "public"),
            "default_branch": branch, "pushed_at": repo.get("pushed_at"), "archived": bool(repo.get("archived")),
-           "reasons": [], "notes": []}
+           "reasons": [], "unknowns": [], "notes": []}
     if res["archived"]:
         res["verdict"] = "archived"
         return res
@@ -157,29 +254,31 @@ def inspect(api, repo, change_repos, now):
     files, wnotes = workflows(api, repo, branch)
     res["notes"] = notes + wnotes
     res["protection"] = prot
-    texts = list(files.values())
-    res["review_caller"] = REVIEW_CALLER_FILE in files or any(REVIEW_CALL_RE.search(t) for t in texts)
-    res["gitleaks"] = any("gitleaks" in t.lower() for t in texts)
-    res["trivy"] = any("trivy" in t.lower() for t in texts)
+    facts = [workflow_facts(t) for t in files.values()]
+    scanners = set().union(*[s for _, s in facts]) if facts else set()
+    res["review_caller"] = any(c for c, _ in facts)
+    res["gitleaks"] = "gitleaks" in scanners
+    res["trivy"] = "trivy" in scanners
     res["in_change_report"] = r in change_repos
     res["change_report_app"] = "unknown"
 
-    why = res["reasons"]
+    why, unknown = res["reasons"], res["unknowns"]
     if not prot["sources"]:
         why.append("no branch protection")
     else:
-        if prot["approvals"] < MIN_APPROVALS:
-            why.append(f"approvals {prot['approvals']} < {MIN_APPROVALS}")
-        if not prot["dismiss_stale"]:
-            why.append("stale reviews not dismissed")
-        if prot["checks"] < MIN_REQUIRED_CHECKS:
-            why.append("no required status checks")
-        if not prot["enforce_admins"]:
-            why.append("admins not enforced")
-        if not prot["force_push_blocked"]:
-            why.append("force push allowed")
-        if not prot["deletion_blocked"]:
-            why.append("deletion allowed")
+        unenforced = []
+        for k in REQUIREMENTS:
+            m = prot["met"][k]
+            if not m:
+                why.append(REQ_SHORTFALL[k])
+            elif True not in m:
+                if None in m:
+                    if UNKNOWN_ADMINS not in unknown:
+                        unknown.append(UNKNOWN_ADMINS)
+                else:
+                    unenforced.append(k)
+        if unenforced:
+            why.append("admins not enforced for: " + ", ".join(unenforced))
     if not res["review_caller"]:
         why.append("no claude-review caller")
     if not res["gitleaks"]:
@@ -188,56 +287,75 @@ def inspect(api, repo, change_repos, now):
         why.append("no trivy")
     if not res["in_change_report"]:
         why.append("not in change report")
-    res["verdict"] = "below" if why else "standard"
+    for n in res["notes"]:
+        unknown.append(f"unreadable: {n}")
+    res["verdict"] = "below" if why else "unknown" if unknown else "standard"
     return res
 
 
 def parse_exceptions(text):
-    """Parses the list-of-mappings subset of YAML used by repo-baseline-exceptions.yml."""
-    out, cur = [], None
-    for raw in text.splitlines():
-        line = raw.split(" #", 1)[0].rstrip() if not raw.lstrip().startswith("#") else ""
-        if not line.strip() or line.strip() == "[]":
-            continue
-        m = re.match(r"^(\s*)(-\s+)?([A-Za-z_]+):\s*(.*)$", line)
-        if not m:
-            raise ValueError(f"unparseable exceptions line: {raw!r}")
-        if m.group(2):
-            cur = {}
-            out.append(cur)
-        if cur is None:
-            raise ValueError(f"exceptions entry must start with '- ': {raw!r}")
-        v = m.group(4).strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-            v = v[1:-1]
-        cur[m.group(3)] = v
-    for e in out:
+    """Parses a JSON list of {repo, reason, reasons, ticket}; reasons lists the shortfalls the entry accepts."""
+    try:
+        data = json.loads(text) if text.strip() else []
+    except json.JSONDecodeError as e:
+        raise ValueError(f"exceptions file is not valid JSON: {e}")
+    if not isinstance(data, list):
+        raise ValueError("exceptions file must be a JSON list")
+    seen = set()
+    for e in data:
+        if not isinstance(e, dict) or set(e) != EXCEPTION_KEYS:
+            raise ValueError(f"each exception needs exactly the keys {sorted(EXCEPTION_KEYS)}: {e!r}")
         for k in ("repo", "reason", "ticket"):
-            if not e.get(k):
-                raise ValueError(f"exception {e.get('repo', '?')!r} is missing {k!r}")
-    return out
+            if not isinstance(e[k], str) or not e[k].strip():
+                raise ValueError(f"exception {e.get('repo')!r}: {k!r} must be a non-empty string")
+        if (not isinstance(e["reasons"], list) or not e["reasons"]
+                or not all(isinstance(x, str) and x for x in e["reasons"])):
+            raise ValueError(f"exception {e['repo']!r}: 'reasons' must be a non-empty list of strings")
+        if e["repo"] in seen:
+            raise ValueError(f"duplicate exception for {e['repo']!r}")
+        seen.add(e["repo"])
+    return data
+
+
+def findings(r):
+    return r["reasons"] + r["unknowns"]
 
 
 def apply_exceptions(results, exceptions):
-    """Marks below repos excepted; returns the exceptions that matched no listed repo."""
+    """Marks below or unknown repos excepted when an entry accepts all their findings.
+
+    Returns the entries that suppressed nothing (no such repo, repo no longer failing, or a finding left over).
+    """
     by_name = {x["repo"]: x for x in results}
     unused = []
     for e in exceptions:
         r = by_name.get(e["repo"])
-        if r is None:
-            unused.append(e)
-        elif r["verdict"] == "below":
-            r["verdict"] = "exception"
+        if r is not None and r["verdict"] in ("below", "unknown") and set(findings(r)) <= set(e["reasons"]):
             r["exception"] = {"reason": e["reason"], "ticket": e["ticket"]}
+            r["verdict"] = "exception"
+        else:
+            unused.append(e)
     return unused
 
 
 def change_report_repos(api):
     src = api.get(f"repos/{ORG}/{CHANGE_REPORT_REPO}/contents/{CHANGE_REPORT_PATH}?ref={CHANGE_REPORT_REF}", raw=True)
-    m = re.search(r"^DEFAULT_REPOS\s*=\s*(\[.*?\])", src, re.M | re.S)
-    if not m:
-        raise ValueError("DEFAULT_REPOS not found in change-report.py")
-    return set(ast.literal_eval(m.group(1)))
+    found = []
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "DEFAULT_REPOS"
+                                                for t in node.targets):
+            found.append(node.value)
+        elif (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+              and node.target.id == "DEFAULT_REPOS" and node.value is not None):
+            found.append(node.value)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == "DEFAULT_REPOS":
+            raise ValueError("DEFAULT_REPOS is modified after assignment in change-report.py")
+    if len(found) != 1:
+        raise ValueError(f"expected one module-level DEFAULT_REPOS assignment, found {len(found)}")
+    value = ast.literal_eval(found[0])
+    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+        raise ValueError("DEFAULT_REPOS is not a list of strings")
+    return set(value)
 
 
 def audit(api, repos, change_repos, exceptions, now):
@@ -247,10 +365,10 @@ def audit(api, repos, change_repos, exceptions, now):
 
 
 def verdict_text(r):
-    if r["verdict"] == "below":
-        return "below: " + "; ".join(r["reasons"])
+    if r["verdict"] in ("below", "unknown"):
+        return r["verdict"] + ": " + "; ".join(findings(r))
     if r["verdict"] == "exception":
-        return f"exception ({r['exception']['ticket']}): " + "; ".join(r["reasons"])
+        return f"exception ({r['exception']['ticket']}): " + "; ".join(findings(r))
     return r["verdict"]
 
 
@@ -263,35 +381,40 @@ def markdown(results, unused):
     for r in results:
         counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
     lines = ["# Repo baseline audit", "", "Counts: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())), "",
-             "| repo | vis | branch | last push | appr | stale | owners | checks | admins | no-force | no-delete "
+             "| repo | vis | branch | last push | appr | stale | owners | checks | no-force | no-delete "
              "| review | gitleaks | trivy | change report | verdict |",
-             "|" + "---|" * 16]
+             "|" + "---|" * 15]
     for r in results:
         pushed = (r["pushed_at"] or "never")[:10]
         head = f"| {r['repo']} | {r['visibility']} | {r['default_branch']} | {pushed} |"
         if "protection" not in r:
-            lines.append(head + " |" * 11 + f" {verdict_text(r)} |")
+            lines.append(head + " |" * 10 + f" {verdict_text(r)} |")
             continue
         p = r["protection"]
         lines.append(head + f" {p['approvals']} | {yn(p['dismiss_stale'])} | {yn(p['code_owners'])} | {p['checks']} "
-                     f"| {yn(p['enforce_admins'])} | {yn(p['force_push_blocked'])} | {yn(p['deletion_blocked'])} "
+                     f"| {yn(p['force_push_blocked'])} | {yn(p['deletion_blocked'])} "
                      f"| {yn(r['review_caller'])} | {yn(r['gitleaks'])} | {yn(r['trivy'])} "
                      f"| {yn(r['in_change_report'])} | {verdict_text(r)} |")
     lines += ["", "Change-report app installation: unknown for every repo. The installation's repository list needs the "
               "app's own token; no read-only org-admin endpoint lists it.",
-              "Admins column: classic enforce_admins, or a ruleset with no bypass actors."]
+              "Admin enforcement is judged per requirement (see README); dormant and archived repos are skipped, not passed."]
     notes = [f"- {r['repo']}: {n}" for r in results for n in r["notes"]]
     if notes:
-        lines += ["", "Read problems (the affected checks may be understated):"] + notes
+        lines += ["", "Read problems:"] + notes
     if unused:
-        lines += ["", "Unused exceptions (no such repo):"] + [f"- {e['repo']} ({e['ticket']})" for e in unused]
+        lines += ["", "Unused exceptions (no repo, repo no longer failing, or findings left over):"]
+        lines += [f"- {e['repo']} ({e['ticket']})" for e in unused]
     return "\n".join(lines) + "\n"
 
 
-def run(api, org, exceptions_path, as_json, now):
+def run(api, org, exceptions_path, as_json, now, exceptions_required=False):
+    if exceptions_path.exists():
+        exceptions = parse_exceptions(exceptions_path.read_text())
+    elif exceptions_required:
+        raise ValueError(f"exceptions file not found: {exceptions_path}")
+    else:
+        exceptions = []
     repos = api.get(f"orgs/{org}/repos?per_page=100&type=all", paginate=True)
-    exc_text = exceptions_path.read_text() if exceptions_path.exists() else ""
-    exceptions = parse_exceptions(exc_text)
     change = change_report_repos(api)
     results, unused = audit(api, repos, change, exceptions, now)
     if as_json:
@@ -299,7 +422,7 @@ def run(api, org, exceptions_path, as_json, now):
                          indent=2) + "\n"
     else:
         out = markdown(results, unused)
-    failed = bool(unused) or any(r["verdict"] == "below" for r in results)
+    failed = bool(unused) or any(r["verdict"] in ("below", "unknown") for r in results)
     return out, (1 if failed else 0)
 
 
@@ -307,18 +430,20 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--org", default=ORG)
-    ap.add_argument("--exceptions", type=Path, default=DEFAULT_EXCEPTIONS)
+    ap.add_argument("--exceptions", type=Path)
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--no-cache", action="store_true", help="bypass gh's 1h response cache")
     args = ap.parse_args(argv)
     try:
-        out, code = run(Gh(), args.org, args.exceptions, args.json, dt.datetime.now(dt.timezone.utc))
-    except (GhError, ValueError) as e:
-        print(f"audit could not run: {e}", file=sys.stderr)
+        out, code = run(Gh(cache=not args.no_cache), args.org, args.exceptions or DEFAULT_EXCEPTIONS, args.json,
+                        dt.datetime.now(dt.timezone.utc), exceptions_required=args.exceptions is not None)
+        if args.out:
+            args.out.write_text(out)
+        else:
+            sys.stdout.write(out)
+    except Exception as e:  # any failure to audit is exit 2, never a verdict
+        print(f"audit could not run: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
-    if args.out:
-        args.out.write_text(out)
-    else:
-        sys.stdout.write(out)
     return code
 
 

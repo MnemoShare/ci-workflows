@@ -174,24 +174,40 @@ Breaking input changes go to `v2`.
 **Standard** (every active org repo; reference: `MnemoShare/mnemo-provisioner`):
 
 - Protected default branch, by classic protection or a ruleset: 1 approval, stale reviews dismissed, CI as required
-  status checks, admins enforced (a ruleset counts only with no bypass actors), force pushes and deletions blocked.
-- A hosted claude-review caller (`.github/workflows/claude-code-review.yml`, or a call to `claude-review.yml` here).
-- gitleaks and trivy in CI.
-- Listed in the weekly change report's `DEFAULT_REPOS`.
+  status checks, force pushes and deletions blocked. Each of those five requirements must also hold for admins:
+  it counts only when it comes from classic protection with `enforce_admins`, or from a ruleset with zero bypass
+  actors. A ruleset whose bypass list cannot be read (403, 5xx, 404, or no `bypass_actors` in the response) makes the
+  repo `unknown`, not enforced.
+- A hosted claude-review caller: a workflow file on the default branch, active in Actions, with a `uses:` line naming
+  `MnemoShare/ci-workflows/.github/workflows/claude-review.yml`. A file name, a comment or a `jobs: {}` placeholder
+  does not count.
+- gitleaks and trivy in CI: an active workflow whose `uses:` value or `run:` command (inline or block) names the tool,
+  after YAML comments are stripped. A step name, env value or comment does not count.
+- Listed in the weekly change report's `DEFAULT_REPOS` (read from `MnemoShare/mnemoshare` `demo/0.x`).
 
 **Enhanced** (the `mnemoshare` app repo's extras, not audited): merge queue, code owners on release branches, signed
 commits, Scout/VEX.
 
-Repos with no push for 180 days are dormant; archived repos are skipped.
+Verdicts: `standard`, `below` (a shortfall is certain), `unknown` (a read failed, so a check cannot be trusted),
+`exception`, `dormant` (no push for 180 days) and `archived`. Dormant and archived repos are skipped, not passed: they
+are not checked at all.
 
 Audit them with `scripts/repo-baseline-audit.py` (python3 and an authenticated `gh`; read-only):
 
 ```bash
 scripts/repo-baseline-audit.py            # markdown table
 scripts/repo-baseline-audit.py --json
+scripts/repo-baseline-audit.py --no-cache # gh responses are otherwise cached for 1h
 ```
 
-It exits 1 when an active repo is below standard or an exception matches no repo. Accepted shortfalls go in
-`repo-baseline-exceptions.yml` (`repo`, `reason`, `ticket`); the verdict becomes `exception`. Whether a repo is in the
-change-report app installation is not readable without the app's own token, so it is not audited. Tests:
-`python3 -m unittest discover -s tests -p '*_test.py'`.
+Exit codes: 0 every active repo is standard or excepted; 1 a repo is below or unknown, or an exception is unused;
+2 the audit could not run (a failed read of the repo list or change-report list, an unparseable change-report
+`DEFAULT_REPOS`, a bad exceptions file, or an `--exceptions` path that does not exist).
+
+Accepted shortfalls go in `repo-baseline-exceptions.json`, a JSON list of
+`{"repo", "reason", "reasons", "ticket"}`; `reasons` lists the exact findings the entry accepts. The verdict becomes
+`exception` only when the entry covers every finding of that repo. An entry that suppresses nothing (no such repo, the
+repo is now standard, dormant or archived, or a finding is not covered) is unused and fails the run.
+
+Whether a repo is in the change-report app installation is not readable without the app's own token, so it is not
+audited. Tests: `python3 -m unittest discover -s tests -p '*_test.py'`.
