@@ -184,12 +184,14 @@ Breaking input changes go to `v2`.
   step itself (an inlined review), or `uses: ./.github/workflows/<file>` where that file is active on the default
   branch, declares `workflow_call` and has the action step. An `@claude` responder (`issue_comment` triggers), a
   `workflow_dispatch`-only caller, a push-only caller, a file name, a comment, text inside `run:` or another block
-  scalar, or a `jobs: {}` placeholder does not count.
+  scalar, or a `jobs: {}` placeholder does not count. The audit does not evaluate `pull_request` `types`, `paths` or
+  `branches` filters, nor what the action is used for, so a filtered or non-review use still counts.
 - gitleaks and trivy in CI, in an active workflow: a `uses:` action whose name is or ends/starts with the tool
   (`gitleaks/gitleaks-action`, `aquasecurity/trivy-action`), or a `run:` command whose command word (first word of a
   line or of a `&&`/`;`/`|` segment, after `sudo`, `VAR=x`, `bash`) is the tool or a script named for it
   (`gitleaks-pr.sh`), or `docker run` of an image, or `npx`, of the tool. Comments, step names, env values and
-  `echo` text do not count. Jobs disabled with `if: false` are not detected: they still count as present.
+  `echo` text, `setup-*` actions and calls whose only use of the tool is `--version` or `version` do not count.
+  Jobs disabled with `if: false` are not detected: they still count as present.
 - Listed in the weekly change report's `DEFAULT_REPOS` (read from `MnemoShare/mnemoshare` `demo/0.x`).
 
 **Enhanced** (the `mnemoshare` app repo's extras, not audited): merge queue, code owners on release branches, signed
@@ -207,15 +209,16 @@ scripts/repo-baseline-audit.py --json
 scripts/repo-baseline-audit.py --no-cache # gh responses are otherwise cached for 1h
 ```
 
-Exit codes: 0 every active repo is standard or excepted; 1 a repo is below or unknown, or an exception is unused or stale;
-2 the audit could not run (a failed read of the repo list or change-report list, an unparseable change-report
+Exit codes: 0 every active repo is standard or excepted; 1 a repo is below or unknown, or an exception is unused or
+stale; 2 the audit could not run (a failed read of the repo list or change-report list, an unparseable change-report
 `DEFAULT_REPOS`, a bad exceptions file, or an `--exceptions` path that does not exist).
 
 Accepted shortfalls go in `repo-baseline-exceptions.json`, a JSON list of
 `{"repo", "reason", "reasons", "ticket"}`; `reasons` lists the exact findings the entry accepts. The verdict becomes
 `exception` only when the entry covers every finding of that repo. An entry that suppresses nothing (no such repo, the
-repo is now standard, dormant or archived, or a finding is not covered) is unused and fails the run. Reasons an entry lists that the repo no longer has are reported as stale and also
-fail the run, so the entry stays as narrow as the shortfall.
+repo is now standard, dormant or archived, or a finding is not covered) is unused and fails the run. Reasons an entry
+lists that the repo no longer has are reported as stale and also fail the run, so the entry stays as narrow as the
+shortfall.
 
 Whether a repo is in the change-report app installation is not readable without the app's own token, so it is not
 audited. Tests: `python3 -m unittest discover -s tests -p '*_test.py'`.

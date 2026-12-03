@@ -286,7 +286,12 @@ class Verdicts(unittest.TestCase):
                  "on:\n  - pull_request_target\n": True, "on:\n  push:\n  pull_request:\n    types: [opened]\n": True,
                  "on: {pull_request: {branches: [main]}}\n": True, '"on":\n  pull_request:\n': True,
                  "true:\n  pull_request:\n": True, "on:\n  push:\n    branches: [pull_request]\n": False,
-                 "on:\n  push: # pull_request\n": False, "name: x\n": False}
+                 "on:\n  push: # pull_request\n": False, "name: x\n": False,
+                 "on:\n  workflow_dispatch:\n    inputs:\n      pull_request:\n        type: boolean\n": False,
+                 "on:\n  - push\n  - workflow_dispatch:\n      - pull_request\n": False,
+                 "on: {workflow_dispatch: {inputs: {pull_request: {type: boolean}}}}\n": False,
+                 "on: {push: {branches: [pull_request]}, pull_request: {}}\n": True,
+                 'on: ["push", "pull_request"]\n': True}
         for text, want in forms.items():
             self.assertEqual(bool(audit.triggers(text) & audit.PR_TRIGGERS), want, text)
 
@@ -318,9 +323,24 @@ class Verdicts(unittest.TestCase):
             found = set(audit.workflow_facts(text)["scanners"])
             self.assertTrue(found, cmd)
 
+    def test_setup_actions_and_version_calls_do_not_count(self):
+        self.assertFalse(audit.workflow_facts("steps:\n  - uses: aquasecurity/setup-trivy@v1\n")["scanners"])
+        for cmd in ("trivy --version", "gitleaks version", "make && trivy version", "docker run aquasec/trivy --version",
+                    "npx gitleaks version", "echo gitleaks", "echo trivy"):
+            text = f"steps:\n  - run: {cmd}\n"
+            self.assertFalse(audit.workflow_facts(text)["scanners"], cmd)
+        self.assertEqual(audit.workflow_facts("steps:\n  - run: trivy version && trivy fs .\n")["scanners"], {"trivy"})
+
+    def test_non_run_block_scalars_are_never_run_lines(self):
+        text = ("steps:\n  - uses: actions/github-script@v7\n    with:\n      script: |\n"
+                "        run: trivy fs .\n        gitleaks detect\n        uses: gitleaks/gitleaks-action@v2\n"
+                "  - name: x\n    env:\n      CMD: >-\n        trivy fs .\n")
+        facts = audit.workflow_facts(text)
+        self.assertEqual(facts["scanners"], set())
+        self.assertEqual(list(audit.command_lines(text)), [("uses", "actions/github-script@v7")])
+
     def test_scanner_uses_forms_count(self):
-        for u in ("gitleaks/gitleaks-action@v2", "aquasecurity/trivy-action@0.1", "aquasecurity/setup-trivy@v1",
-                  "docker://aquasec/trivy"):
+        for u in ("gitleaks/gitleaks-action@v2", "aquasecurity/trivy-action@0.1", "docker://aquasec/trivy"):
             self.assertTrue(audit.workflow_facts(f"steps:\n  - uses: {u}\n")["scanners"], u)
         self.assertFalse(audit.workflow_facts("steps:\n  - uses: actions/cache@v4\n")["scanners"])
 

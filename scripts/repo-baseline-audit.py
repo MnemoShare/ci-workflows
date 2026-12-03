@@ -192,6 +192,7 @@ WRAPPERS = {"sudo", "time", "exec", "env", "command", "nohup", "bash", "sh", "py
 SHELL_KEYWORDS = {"if", "then", "do", "else", "!", "{", "("}
 RUNNERS = {"npx", "pnpx", "bunx", "uvx", "pipx"}
 CONTAINER_CLIS = {"docker", "podman"}
+VERSION_ARGS = {"--version", "version"}
 
 
 def command_lines(text):
@@ -220,8 +221,34 @@ def command_lines(text):
             yield m.group(2), m.group(3)
 
 
+def inline_items(val):
+    """Top-level entries of an inline list or map: item text, or key of a key: value pair."""
+    inner, depth, cur, parts, quote = val.strip()[1:], 0, "", [], None
+    for ch in inner:
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+            continue
+        cur += ch
+    parts.append(cur)
+    return {p.split(":")[0].strip("\"' \t") for p in parts if p.strip()}
+
+
 def triggers(text):
-    """Event names in the top-level on: of a workflow (string, list, inline map, block list or block map)."""
+    """Event names in the top-level on: of a workflow (string, list, map; inline or block).
+
+    Only entries at the first nesting level count, so an input or filter named like an event is not a trigger.
+    """
     lines = [(len(r) - len(r.lstrip(" ")), strip_comment(r).strip()) for r in text.splitlines() if r.strip()]
     for i, (indent, line) in enumerate(lines):
         m = ON_KEY_RE.match(line) if indent == 0 else None
@@ -229,17 +256,17 @@ def triggers(text):
             continue
         val = m.group(1).strip()
         if val:
-            if val[0] in "[{":
-                return set(re.findall(r"[A-Za-z_]+", val))
-            return {val.strip("\"'")}
+            return inline_items(val) if val[0] in "[{" else {val.strip("\"'")}
         out, child = set(), None
         for ind, ln in lines[i + 1:]:
             if ind == 0:
                 break
             child = ind if child is None else child
+            if ind != child:
+                continue
             if ln.startswith("-"):
                 out.add(ln[1:].strip().split(":")[0].strip("\"' "))
-            elif ind == child:
+            else:
                 out.add(ln.split(":")[0].strip("\"' "))
         return out
     return set()
@@ -247,7 +274,9 @@ def triggers(text):
 
 def uses_scanners(val):
     tokens = re.split(r"[/@:\s]+", val.strip("\"'").lower())
-    return {s for s in SCANNERS if any(t == s or t.startswith(s + "-") or t.endswith("-" + s) for t in tokens)}
+    return {s for s in SCANNERS
+            if any(t == s or t.startswith(s + "-") or (t.endswith("-" + s) and not t.startswith("setup-"))
+                   for t in tokens)}
 
 
 def name_is(token, tool):
@@ -271,12 +300,17 @@ def run_scanners(line):
             continue
         cmd, rest = toks[i], toks[i + 1:]
         if cmd.rsplit("/", 1)[-1] in CONTAINER_CLIS:
-            cands = [t.split("@")[0].split(":")[0] for t in rest if "/" in t and not t.startswith("-")]
+            cands = [(j, t.split("@")[0].split(":")[0]) for j, t in enumerate(rest)
+                     if "/" in t and not t.startswith("-")]
         elif cmd in RUNNERS:
-            cands = [t for t in rest if not t.startswith("-") and t not in ("run", "dlx")][:1]
+            cands = [(j, t) for j, t in enumerate(rest) if not t.startswith("-") and t not in ("run", "dlx")][:1]
         else:
-            cands = [cmd]
-        found |= {s for s in SCANNERS if any(name_is(c, s) for c in cands)}
+            cands = [(-1, cmd)]
+        for j, c in cands:
+            tail = rest[j + 1:j + 2]
+            if tail and tail[0] in VERSION_ARGS:
+                continue
+            found |= {s for s in SCANNERS if name_is(c, s)}
     return found
 
 
