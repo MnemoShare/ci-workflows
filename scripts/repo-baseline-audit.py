@@ -25,6 +25,8 @@ CACHE_TTL = "1h"
 DEFAULT_EXCEPTIONS = Path(__file__).resolve().parent.parent / "repo-baseline-exceptions.json"
 REVIEW_CALL_RE = re.compile(r"MnemoShare/ci-workflows/\.github/workflows/claude-review\.yml(@|\s|$)")
 SCANNERS = ("gitleaks", "trivy")
+REVIEW_ACTION_RE = re.compile(r"^anthropics/claude-code-action(@|$)")
+LOCAL_WORKFLOW_RE = re.compile(r"^\./(\.github/workflows/[^\s@]+\.ya?ml)$")
 MIN_APPROVALS = 1
 MIN_REQUIRED_CHECKS = 1
 REQUIREMENTS = ("approvals", "stale", "checks", "force_push", "deletion")
@@ -207,9 +209,17 @@ def command_lines(text):
 
 def workflow_facts(text):
     cmds = list(command_lines(text))
-    scanners = {s for s in SCANNERS if any(s in v.lower() for _, v in cmds)}
-    caller = any(k == "uses" and REVIEW_CALL_RE.search(v) for k, v in cmds)
-    return caller, scanners
+    return {"scanners": {s for s in SCANNERS if any(s in v.lower() for _, v in cmds)},
+            "hosted_call": any(k == "uses" and REVIEW_CALL_RE.search(v) for k, v in cmds),
+            "review_action": any(k == "uses" and REVIEW_ACTION_RE.match(v.strip("\"'")) for k, v in cmds),
+            "local_calls": {m.group(1) for k, v in cmds if k == "uses"
+                            for m in [LOCAL_WORKFLOW_RE.match(v.strip("\"'"))] if m}}
+
+
+def has_review_caller(facts):
+    """facts: {path: workflow_facts}. A hosted call, the review action itself, or a local reusable file that has it."""
+    return any(f["hosted_call"] or f["review_action"]
+               or any(facts.get(p, {}).get("review_action") for p in f["local_calls"]) for f in facts.values())
 
 
 def workflows(api, repo, branch):
@@ -254,9 +264,9 @@ def inspect(api, repo, change_repos, now):
     files, wnotes = workflows(api, repo, branch)
     res["notes"] = notes + wnotes
     res["protection"] = prot
-    facts = [workflow_facts(t) for t in files.values()]
-    scanners = set().union(*[s for _, s in facts]) if facts else set()
-    res["review_caller"] = any(c for c, _ in facts)
+    facts = {p: workflow_facts(t) for p, t in files.items()}
+    scanners = set().union(*[f["scanners"] for f in facts.values()]) if facts else set()
+    res["review_caller"] = has_review_caller(facts)
     res["gitleaks"] = "gitleaks" in scanners
     res["trivy"] = "trivy" in scanners
     res["in_change_report"] = r in change_repos

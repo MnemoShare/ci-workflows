@@ -179,8 +179,10 @@ Breaking input changes go to `v2`.
   actors. A ruleset whose bypass list cannot be read (403, 5xx, 404, or no `bypass_actors` in the response) makes the
   repo `unknown`, not enforced.
 - A hosted claude-review caller: a workflow file on the default branch, active in Actions, with a `uses:` line naming
-  `MnemoShare/ci-workflows/.github/workflows/claude-review.yml`. A file name, a comment or a `jobs: {}` placeholder
-  does not count.
+  `MnemoShare/ci-workflows/.github/workflows/claude-review.yml`, or an inlined copy: an active workflow with an
+  uncommented `uses: anthropics/claude-code-action` step, directly or in a local reusable file it calls with
+  `uses: ./.github/workflows/<file>` (that file must exist and be active on the default branch). A file name, a comment
+  or a `jobs: {}` placeholder does not count.
 - gitleaks and trivy in CI: an active workflow whose `uses:` value or `run:` command (inline or block) names the tool,
   after YAML comments are stripped. A step name, env value or comment does not count.
 - Listed in the weekly change report's `DEFAULT_REPOS` (read from `MnemoShare/mnemoshare` `demo/0.x`).

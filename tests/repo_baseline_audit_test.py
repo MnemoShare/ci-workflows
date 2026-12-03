@@ -16,6 +16,7 @@ O = "MnemoShare"
 CALLER = "jobs:\n  review:\n    uses: MnemoShare/ci-workflows/.github/workflows/claude-review.yml@v1\n"
 SCAN = ("jobs:\n  scan:\n    steps:\n      - uses: gitleaks/gitleaks-action@v2\n"
         "      - run: |\n          trivy fs .\n")
+ACTION = "jobs:\n  r:\n    steps:\n      - uses: anthropics/claude-code-action@abc # v1\n"
 REVIEW_PATH = ".github/workflows/claude-code-review.yml"
 CI_PATH = ".github/workflows/ci.yml"
 
@@ -185,6 +186,30 @@ class Verdicts(unittest.TestCase):
     def test_caller_in_ci_workflow_counts(self):
         files = {CI_PATH: SCAN + CALLER.replace("jobs:\n", "")}
         self.assertEqual(inspect(world(rs=rules(), files=files))["verdict"], "standard")
+
+    def test_local_reusable_review_file_counts(self):
+        files = {CI_PATH: SCAN + "  review:\n    uses: ./.github/workflows/claude-code-review.yml\n",
+                 REVIEW_PATH: ACTION}
+        self.assertEqual(inspect(world(rs=rules(), files=files))["verdict"], "standard")
+
+    def test_file_with_review_action_directly_counts(self):
+        files = {CI_PATH: SCAN + ACTION.replace("jobs:\n", "")}
+        self.assertEqual(inspect(world(rs=rules(), files=files))["verdict"], "standard")
+
+    def test_local_reusable_file_with_commented_action_does_not_count(self):
+        files = {CI_PATH: SCAN + "  review:\n    uses: ./.github/workflows/claude-code-review.yml\n",
+                 REVIEW_PATH: "jobs:\n  r:\n    steps:\n      # - uses: anthropics/claude-code-action@v1\n"}
+        self.assertEqual(inspect(world(rs=rules(), files=files))["reasons"], ["no claude-review caller"])
+
+    def test_local_uses_of_missing_file_does_not_count(self):
+        files = {CI_PATH: SCAN + "  review:\n    uses: ./.github/workflows/claude-code-review.yml\n"}
+        self.assertEqual(inspect(world(rs=rules(), files=files))["reasons"], ["no claude-review caller"])
+
+    def test_local_uses_of_disabled_file_does_not_count(self):
+        files = {CI_PATH: SCAN + "  review:\n    uses: ./.github/workflows/claude-code-review.yml\n",
+                 REVIEW_PATH: ACTION}
+        res = inspect(world(rs=rules(), files=files, states={REVIEW_PATH: "disabled_manually"}))
+        self.assertEqual(res["reasons"], ["no claude-review caller"])
 
     def test_scanner_named_only_in_comment_name_or_env_does_not_count(self):
         text = ("# gitleaks\njobs:\n  a:\n    name: trivy scan\n    env:\n      TOOL: gitleaks\n"
