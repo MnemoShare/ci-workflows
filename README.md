@@ -168,3 +168,57 @@ Callers pin `@v1`, so a prompt or model change reaches every repo when `v1` move
 3. Move `v1`: `git tag -f v1 && git push -f origin v1`.
 
 Breaking input changes go to `v2`.
+
+## Repo baseline tiers
+
+**Standard** (every active org repo; reference: `MnemoShare/mnemo-provisioner`):
+
+- Protected default branch, by classic protection or a ruleset: 1 approval, stale reviews dismissed, CI as required
+  status checks, force pushes and deletions blocked. Each of those five requirements must also hold for admins:
+  it counts only when it comes from classic protection with `enforce_admins`, or from a ruleset with zero bypass
+  actors. A ruleset whose bypass list cannot be read (403, 5xx, 404, or no `bypass_actors` in the response) makes the
+  repo `unknown`, not enforced.
+- A claude-review caller. The calling workflow must be active in Actions and run on `pull_request` or
+  `pull_request_target` (string, list or map form of `on:`). It must then either have a `uses:` of
+  `MnemoShare/ci-workflows/.github/workflows/claude-review.yml`, or an uncommented `uses: anthropics/claude-code-action`
+  step itself (an inlined review), or `uses: ./.github/workflows/<file>` where that file is active on the default
+  branch, declares `workflow_call` and has the action step. An `@claude` responder (`issue_comment` triggers), a
+  `workflow_dispatch`-only caller, a push-only caller, a file name, a comment, text inside `run:` or another block
+  scalar, or a `jobs: {}` placeholder does not count. The audit does not evaluate `pull_request` `types`, `paths` or
+  `branches` filters, nor what the action is used for, so a filtered or non-review use still counts.
+- gitleaks and trivy in CI, in an active workflow: a `uses:` action whose name is or ends/starts with the tool
+  (`gitleaks/gitleaks-action`, `aquasecurity/trivy-action`), or a `run:` command whose command word (first word of a
+  line or of a `&&`/`;`/`|` segment, after `sudo`, `VAR=x`, `bash`) is the tool or a script named for it
+  (`gitleaks-pr.sh`), or `docker run` of an image, or `npx`, of the tool. Comments, step names, env values and
+  `echo` text, `setup-*` actions and calls whose only use of the tool is `--version` or `version` do not count.
+  Jobs disabled with `if: false` are not detected: they still count as present.
+- Listed in the weekly change report's `DEFAULT_REPOS` (read from `MnemoShare/mnemoshare` `demo/0.x`).
+
+**Enhanced** (the `mnemoshare` app repo's extras, not audited): merge queue, code owners on release branches, signed
+commits, Scout/VEX.
+
+Verdicts: `standard`, `below` (a shortfall is certain), `unknown` (a read failed, so a check cannot be trusted),
+`exception`, `dormant` (no push for 180 days) and `archived`. Dormant and archived repos are skipped, not passed: they
+are not checked at all.
+
+Audit them with `scripts/repo-baseline-audit.py` (python3 and an authenticated `gh`; read-only):
+
+```bash
+scripts/repo-baseline-audit.py            # markdown table
+scripts/repo-baseline-audit.py --json
+scripts/repo-baseline-audit.py --no-cache # gh responses are otherwise cached for 1h
+```
+
+Exit codes: 0 every active repo is standard or excepted; 1 a repo is below or unknown, or an exception is unused or
+stale; 2 the audit could not run (a failed read of the repo list or change-report list, an unparseable change-report
+`DEFAULT_REPOS`, a bad exceptions file, or an `--exceptions` path that does not exist).
+
+Accepted shortfalls go in `repo-baseline-exceptions.json`, a JSON list of
+`{"repo", "reason", "reasons", "ticket"}`; `reasons` lists the exact findings the entry accepts. The verdict becomes
+`exception` only when the entry covers every finding of that repo. An entry that suppresses nothing (no such repo, the
+repo is now standard, dormant or archived, or a finding is not covered) is unused and fails the run. Reasons an entry
+lists that the repo no longer has are reported as stale and also fail the run, so the entry stays as narrow as the
+shortfall.
+
+Whether a repo is in the change-report app installation is not readable without the app's own token, so it is not
+audited. Tests: `python3 -m unittest discover -s tests -p '*_test.py'`.
