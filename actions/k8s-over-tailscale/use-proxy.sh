@@ -18,6 +18,12 @@ if ! cluster=$(kubectl config view --minify -o jsonpath='{.clusters[0].name}') |
   exit 1
 fi
 
+# "kubectl config unset" splits its argument on dots, so it would silently keep the CA.
+if [[ $cluster == *.* ]]; then
+  echo "::error::Cluster name '$cluster' contains a dot: rename it in the kubeconfig"
+  exit 1
+fi
+
 # The proxy runs in noauth mode and does not forward client certificates, so such a
 # kubeconfig would reach the API as an anonymous user.
 cert=$(kubectl config view --minify --raw -o jsonpath='{.users[0].user.client-certificate-data}{.users[0].user.client-certificate}')
@@ -33,12 +39,12 @@ kubectl config set-cluster "$cluster" --server="https://$server" >/dev/null
 
 # A node that has just joined can take a few seconds to resolve tailnet names.
 for attempt in $(seq 1 "${K8S_PROXY_ATTEMPTS:-12}"); do
-  if curl -fsS -o /dev/null --max-time 15 "https://$server/version" 2>/dev/null; then
+  if reason=$(curl -fsS -o /dev/null --max-time 15 "https://$server/version" 2>&1); then
     echo "kubectl now uses https://$server"
     exit 0
   fi
   echo "Waiting for the Kubernetes proxy (attempt $attempt)"
   sleep "${K8S_PROXY_WAIT:-5}"
 done
-echo "::error::Cannot reach the Kubernetes proxy at $server over Tailscale"
+echo "::error::Cannot reach the Kubernetes proxy at $server over Tailscale: $reason"
 exit 1
