@@ -21,6 +21,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml jq
       - name: Attestation harness
         run: tests/attestation.sh
+      - name: Kubernetes over Tailscale tests
+        run: tests/k8s-over-tailscale.sh
       - name: Repo baseline audit tests
         run: python3 -I -m unittest discover -s tests -p '*_test.py'
       - name: Lint workflows

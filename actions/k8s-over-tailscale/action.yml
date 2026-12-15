@@ -1,0 +1,53 @@
+name: Kubernetes over Tailscale
+description: >-
+  Point the job's current kubeconfig at the Tailscale operator's Kubernetes API
+  proxy. Run it after every step that writes a kubeconfig.
+
+inputs:
+  server:
+    description: Proxy host name. Empty means leave the kubeconfig on the public address.
+    required: true
+  oauth-client-id:
+    description: Tailscale OAuth client for tag:k8s-deploy. Needed on GitHub-hosted runners only.
+    required: false
+    default: ''
+  oauth-secret:
+    description: Secret of that OAuth client. Needed on GitHub-hosted runners only.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Check whether this runner must join the tailnet
+      id: tailnet
+      shell: bash
+      env:
+        SERVER: ${{ inputs.server }}
+        HOSTED: ${{ runner.environment == 'github-hosted' }}
+        CLIENT_ID: ${{ inputs.oauth-client-id }}
+        SECRET: ${{ inputs.oauth-secret }}
+      run: |
+        join=false
+        if [ -n "$SERVER" ] && [ "$HOSTED" = true ] && ! tailscale status >/dev/null 2>&1; then
+          if [ -z "$CLIENT_ID" ] || [ -z "$SECRET" ]; then
+            echo "::error::A GitHub-hosted runner needs oauth-client-id and oauth-secret to join the tailnet"
+            exit 1
+          fi
+          join=true
+        fi
+        echo "join=$join" >> "$GITHUB_OUTPUT"
+
+    - name: Join the tailnet
+      if: steps.tailnet.outputs.join == 'true'
+      uses: tailscale/github-action@99a8333667fff04fdd6cffb46dfd409f8329a7bf # v4.3.0
+      with:
+        oauth-client-id: ${{ inputs.oauth-client-id }}
+        oauth-secret: ${{ inputs.oauth-secret }}
+        tags: tag:k8s-deploy
+
+    - name: Point kubectl at the proxy
+      shell: bash
+      env:
+        K8S_PROXY_SERVER: ${{ inputs.server }}
+      run: '"$GITHUB_ACTION_PATH/use-proxy.sh"'

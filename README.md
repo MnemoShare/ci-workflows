@@ -222,3 +222,25 @@ shortfall.
 
 Whether a repo is in the change-report app installation is not readable without the app's own token, so it is not
 audited. Tests: `python3 -m unittest discover -s tests -p '*_test.py'`.
+
+## k8s-over-tailscale
+
+`actions/k8s-over-tailscale` points a job's kubeconfig at the Kubernetes API proxy on
+the tailnet. Every workflow that talks to the production cluster must call it right
+after **each** step that writes a kubeconfig, because writing one again puts the public
+address back.
+
+```yaml
+      - name: Use the Kubernetes API over Tailscale
+        uses: MnemoShare/ci-workflows/actions/k8s-over-tailscale@<commit sha>
+        with:
+          server: ${{ vars.K8S_PROXY_SERVER }}
+          # GitHub-hosted runners only; the metal runners are already on the tailnet.
+          oauth-client-id: ${{ secrets.TS_K8S_DEPLOY_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_K8S_DEPLOY_SECRET }}
+```
+
+Pin the commit SHA, not `v1`: the action receives a Tailscale secret. Kubernetes
+credentials are unchanged, but the kubeconfig must use a token, not a client
+certificate. Clearing the org variable `K8S_PROXY_SERVER` sends every workflow back to
+the public address, which works only while the control-plane firewall is off.
